@@ -1,450 +1,121 @@
-
 #include <Arduino.h>
 
-// ==========================================
-// PIN CONFIGURATION
-// ==========================================
+#define SENSOR_PIN 4
+#define MOTOR_PIN  6
+#define MOTOR_OFF  255
 
-#define PD_PIN       4
-#define OPPD_PIN     5
-#define BUZZ_PIN     8
-#define MOTOR_PIN_1  1   // Vacuum motor - PWM
-#define MOTOR_PIN_2  2   // Fluid pump - ON/OFF
+// ---- Sensor (MP3V5050V, Vout = Vs*(0.018*P + 0.94)) ----
+const float SENSOR_VS = 3.3f;
+const float MV_PER_MMHG = SENSOR_VS * 0.018f * 1000.0f / 7.50062f;  // ~7.92
+float vAtmMv = 3100;                       // set by tare()
 
-// ==========================================
-// PRESSURE SENSOR CONFIGURATION
-// ==========================================
+// ---- Limits / tuning ----
+const float SET_MIN = 5, SET_MAX = 250;    // mmHg
+const float OVER_VAC = 300;                // emergency cutoff
+const float MIN_EFFORT = 60;               // lowest PWM effort where motor spins (tune)
+const float RESTART_BAND = 5.0f;           // restart pump when vacuum falls this far below setpoint
+const uint32_t DT_MS = 50;
+float Kp = 2.5f, Ki = 0.8f, Kd = 0.15f;
 
-const float SENSOR_SUPPLY = 3.0f;
-const float KPA_TO_MMHG = 7.50062f;
-const int SAMPLES = 16;
+float setpoint = 0, vac = 0, integ = 0, lastMeas = 0, dFilt = 0;
+bool holding = false;                      // true = target reached, motor off
 
-// ==========================================
-// PID CONFIGURATION
-// ==========================================
-
-float Kp = 0.5f;
-float Ki = 0.1f;
-float Kd = 0.0f;
-
-float setpoint = 0.0f;
-float integral = 0.0f;
-float previousError = 0.0f;
-
-const float deadband = 2.0f;
-
-const unsigned long PID_INTERVAL = 400;
-unsigned long previousMillis = 0;
-
-bool pidEnabled = false;
-bool pumpRequested = false;
-
-#define MOTOR_PWM_OFF 255
-
-// ==========================================
-// ADC VOLTAGE READING
-// ==========================================
-
-float readVoltage(int pin)
-{
-    uint32_t total = 0;
-
-    for (int i = 0; i < SAMPLES; i++)
-    {
-        total += analogReadMilliVolts(pin);
-    }
-
-    return (total / (float)SAMPLES) / 1000.0f;
+void setMotor(float e) {                   // effort 0..255, 0 = off
+  e = constrain(e, 0.0f, 255.0f);
+  analogWrite(MOTOR_PIN, MOTOR_OFF - (int)e);
 }
 
-// ==========================================
-// PRESSURE CONVERSION
-// ==========================================
-
-float voltageToMMHg(float voltage)
-{
-    return ((voltage / SENSOR_SUPPLY) - 0.94f)
-           / 0.018f * KPA_TO_MMHG;
+float readMv() {
+  uint32_t s = 0;
+  for (int i = 0; i < 16; i++) s += analogReadMilliVolts(SENSOR_PIN);
+  return s / 16.0f;
 }
 
-float readPressure()
-{
-    // Positive vacuum magnitude in mmHg
-    return -voltageToMMHg(readVoltage(PD_PIN));
+void tare() {                              // motor off, system vented
+  setMotor(0); delay(300);
+  float s = 0;
+  for (int i = 0; i < 32; i++) { s += readMv(); delay(5); }
+  vAtmMv = s / 32.0f;
+  vac = 0; lastMeas = 0; integ = 0; dFilt = 0; holding = false;
+  Serial.printf("Tare: %.0f mV\n", vAtmMv);
 }
 
-// ==========================================
-// PRESSURE SENSOR TEST
-// ==========================================
-
-void Pressure_Test()
-{
-    float pdVoltage = readVoltage(PD_PIN);
-    float oppdVoltage = readVoltage(OPPD_PIN);
-
-    float pdPressure = voltageToMMHg(pdVoltage);
-    float oppdPressure = voltageToMMHg(oppdVoltage);
-
-    Serial.println();
-    Serial.println("========== PRESSURE TEST ==========");
-
-    Serial.printf("PD Voltage    : %.3f V\n", pdVoltage);
-    Serial.printf("OPPD Voltage  : %.3f V\n", oppdVoltage);
-
-    Serial.printf("PD Pressure   : %.2f mmHg\n", pdPressure);
-    Serial.printf("OPPD Pressure : %.2f mmHg\n", oppdPressure);
-
-    Serial.printf("PD Vacuum     : %.2f mmHg\n", -pdPressure);
-    Serial.printf("OPPD Vacuum   : %.2f mmHg\n", -oppdPressure);
-
-    Serial.printf("Voltage Diff  : %.2f mV\n",
-                  fabsf(pdVoltage - oppdVoltage) * 1000);
-
-    Serial.printf("Pressure Diff : %.2f mmHg\n",
-                  fabsf(pdPressure - oppdPressure));
-
-    if (pdVoltage > 2.5f)
-    {
-        Serial.println("WARNING: Op-amp input limitation");
-    }
-
-    Serial.println("===================================");
+bool readVacuum() {                        // false on sensor fault
+  float mv = readMv();
+  if (mv < 40 || mv > 3250) return false;
+  vac = 0.7f * vac + 0.3f * ((vAtmMv - mv) / MV_PER_MMHG);
+  return true;
 }
 
-// ==========================================
-// BUZZER CONTROL
-// ==========================================
-
-void Buzzer_ON()
-{
-    digitalWrite(BUZZ_PIN, HIGH);
-    Serial.println("[BUZZER] ON");
+void setTargetMmHg(float mmHg) {
+  setpoint = (mmHg <= 0) ? 0 : constrain(mmHg, SET_MIN, SET_MAX);
+  integ = 0; dFilt = 0; lastMeas = vac; holding = false;
 }
 
-void Buzzer_OFF()
-{
-    digitalWrite(BUZZ_PIN, LOW);
-    Serial.println("[BUZZER] OFF");
+void pidStep() {
+  const float dt = DT_MS / 1000.0f;
+
+  if (!readVacuum()) { setMotor(0); integ = 0; Serial.println("SENSOR FAULT"); return; }
+  if (setpoint == 0 || vac > OVER_VAC) { setMotor(0); integ = 0; return; }
+
+  float err = setpoint - vac;
+
+  // ---- reached target -> motor OFF and stay off ----
+  if (!holding && vac >= setpoint) {
+    holding = true;
+    integ = 0; dFilt = 0;
+  }
+  // ---- leak: vacuum dropped below target by RESTART_BAND -> run PID again ----
+  if (holding && vac < setpoint - RESTART_BAND) {
+    holding = false;
+    integ = 0; dFilt = 0; lastMeas = vac;
+  }
+  if (holding) {
+    setMotor(0);
+    lastMeas = vac;
+    static uint32_t lp = 0;
+    if (millis() - lp > 500) { lp = millis(); Serial.printf("HOLD set:%.0f meas:%.1f\n", setpoint, vac); }
+    return;
+  }
+
+  // ---- pumping down: PID ----
+  float dMeas = (vac - lastMeas) / dt;     // derivative on measurement
+  lastMeas = vac;
+  dFilt = 0.7f * dFilt + 0.3f * dMeas;
+
+  float out = Kp * err + integ - Kd * dFilt;
+  float sat = constrain(out, 0.0f, 255.0f);
+  if (out == sat || (out > 255 && err < 0) || (out < 0 && err > 0))   // anti-windup
+    integ += Ki * err * dt;
+  integ = constrain(integ, 0.0f, 255.0f);
+
+  float effort = (sat < 1) ? 0 : MIN_EFFORT + sat * (255 - MIN_EFFORT) / 255.0f;
+  setMotor(effort);
+
+  static uint32_t lastPrint = 0;
+  if (millis() - lastPrint > 200) {
+    lastPrint = millis();
+    Serial.printf("RUN  set:%.0f meas:%.1f effort:%.0f\n", setpoint, vac, effort);
+  }
 }
 
-// ==========================================
-// MOTOR OUTPUT INTERLOCK
-// ==========================================
-
-void Motor1_Write(int pwm)
-{
-    // Report requested PWM for bench verification.
-    // Physical vacuum motor remains OFF.
-    analogWrite(MOTOR_PIN_1, MOTOR_PWM_OFF);
-
-    Serial.printf("Requested PWM : %d\n", pwm);
+void setup() {
+  Serial.begin(115200);
+  analogReadResolution(12);
+  analogSetPinAttenuation(SENSOR_PIN, ADC_11db);
+  pinMode(MOTOR_PIN, OUTPUT);
+  setMotor(0);
+  tare();
+  Serial.println("Type mmHg (5-250) to set, 0 = off, t = re-tare");
 }
 
-void Motor2_Write(bool state)
-{
-    // Physical fluid pump remains OFF.
-    digitalWrite(MOTOR_PIN_2, LOW);
-
-    Serial.printf("Pump request  : %s\n",
-                  state ? "ON" : "OFF");
-}
-
-// ==========================================
-// FLUID PUMP CONTROL
-// ==========================================
-
-void Pump_ON()
-{
-    pumpRequested = true;
-    Motor2_Write(true);
-
-    Serial.println("[MOTOR 2] ON request - bench interlock");
-}
-
-void Pump_OFF()
-{
-    pumpRequested = false;
-    Motor2_Write(false);
-
-    Serial.println("[MOTOR 2] OFF");
-}
-
-// ==========================================
-// PID STOP
-// ==========================================
-
-void PID_Stop()
-{
-    pidEnabled = false;
-
-    integral = 0.0f;
-    previousError = 0.0f;
-
-    Motor1_Write(MOTOR_PWM_OFF);
-
-    Serial.println("[PID] STOPPED");
-}
-
-// ==========================================
-// PID START
-// ==========================================
-
-void PID_Start(float target)
-{
-    // Setpoint range for calculation testing
-    if (!isfinite(target) || target < 5 || target > 250)
-    {
-        Serial.println("Invalid setpoint");
-        return;
-    }
-
-    setpoint = target;
-
-    integral = 0.0f;
-    previousError = setpoint - readPressure();
-
-    previousMillis = millis();
-    pidEnabled = true;
-
-    Serial.printf("[PID] Target: %.2f mmHg\n", setpoint);
-}
-
-// ==========================================
-// PID CONTROLLER
-// ==========================================
-
-void PID_Update()
-{
-    if (!pidEnabled)
-        return;
-
-    unsigned long now = millis();
-
-    if (now - previousMillis < PID_INTERVAL)
-        return;
-
-    float dt = (now - previousMillis) / 1000.0f;
-    previousMillis = now;
-
-    float currentPressure = readPressure();
-
-    // Check nominal sensor range
-    if (!isfinite(currentPressure) ||
-        currentPressure < -10.0f ||
-        currentPressure > 375.03f)
-    {
-        Serial.println("[FAULT] Invalid pressure reading");
-        PID_Stop();
-        return;
-    }
-
-    float error = setpoint - currentPressure;
-
-    int motorPWM = MOTOR_PWM_OFF;
-    float controlSignal = 0.0f;
-
-    if (error > deadband)
-    {
-        // Proportional term
-        float P = Kp * error;
-
-        // Integral term with anti-windup
-        integral += error * dt;
-        integral = constrain(integral, 0.0f, 1000.0f);
-
-        float I = Ki * integral;
-
-        // Derivative term
-        float D = Kd * (error - previousError) / dt;
-
-        // PID output
-        controlSignal = P + I + D;
-
-        controlSignal = constrain(
-            controlSignal, 0.0f, 255.0f
-        );
-
-        // Active-low PWM
-        motorPWM = 255 - (int)controlSignal;
-    }
-    else
-    {
-        // Target reached or exceeded
-        motorPWM = MOTOR_PWM_OFF;
-        integral = 0.0f;
-    }
-
-    previousError = error;
-
-    Serial.println();
-    Serial.println("========== PID TEST ==========");
-
-    Serial.printf("Setpoint      : %.2f mmHg\n", setpoint);
-    Serial.printf("Actual        : %.2f mmHg\n", currentPressure);
-    Serial.printf("Error         : %.2f mmHg\n", error);
-    Serial.printf("PID Output    : %.2f\n", controlSignal);
-
-    Motor1_Write(motorPWM);
-
-    Serial.printf("Requested Duty: %.1f %%\n",
-                  (255 - motorPWM) * 100.0f / 255.0f);
-
-    Serial.println("==============================");
-}
-
-// ==========================================
-// STOP ALL OUTPUTS
-// ==========================================
-
-void Stop_All()
-{
-    PID_Stop();
-    Pump_OFF();
-    Buzzer_OFF();
-
-    Serial.println("[SYSTEM] ALL OUTPUTS OFF");
-}
-
-// ==========================================
-// COMMAND MENU
-// ==========================================
-
-void Print_Help()
-{
-    Serial.println();
-    Serial.println("======= AVAILABLE COMMANDS =======");
-
-    Serial.println("P       - Pressure Sensor Test");
-    Serial.println("BON     - Buzzer ON");
-    Serial.println("BOFF    - Buzzer OFF");
-    Serial.println("M2ON    - Fluid Pump ON Request");
-    Serial.println("M2OFF   - Fluid Pump OFF");
-    Serial.println("PID 50  - PID Calculation Test");
-    Serial.println("PIDOFF  - Stop PID");
-    Serial.println("STOP    - Stop All Outputs");
-    Serial.println("HELP    - Display Commands");
-
-    Serial.println("==================================");
-}
-
-// ==========================================
-// COMMAND PROCESSING
-// ==========================================
-
-void Process_Command(String command)
-{
-    command.trim();
-    command.toUpperCase();
-
-    if (command.length() == 0)
-        return;
-
-    if (command == "P")
-    {
-        Pressure_Test();
-    }
-    else if (command == "BON")
-    {
-        Buzzer_ON();
-    }
-    else if (command == "BOFF")
-    {
-        Buzzer_OFF();
-    }
-    else if (command == "M2ON")
-    {
-        Pump_ON();
-    }
-    else if (command == "M2OFF")
-    {
-        Pump_OFF();
-    }
-    else if (command.startsWith("PID "))
-    {
-        float target = command.substring(4).toFloat();
-        PID_Start(target);
-    }
-    else if (command == "PIDOFF")
-    {
-        PID_Stop();
-    }
-    else if (command == "STOP")
-    {
-        Stop_All();
-    }
-    else if (command == "HELP")
-    {
-        Print_Help();
-    }
-    else
-    {
-        Serial.println("[ERROR] Invalid Command");
-    }
-}
-
-// ==========================================
-// SETUP
-// ==========================================
-
-void setup()
-{
-    // Set safe initial output states
-    digitalWrite(MOTOR_PIN_1, HIGH);
-    digitalWrite(MOTOR_PIN_2, LOW);
-    digitalWrite(BUZZ_PIN, LOW);
-
-    pinMode(MOTOR_PIN_1, OUTPUT);
-    pinMode(MOTOR_PIN_2, OUTPUT);
-    pinMode(BUZZ_PIN, OUTPUT);
-
-    analogWrite(MOTOR_PIN_1, MOTOR_PWM_OFF);
-
-    // ADC initialization
-    pinMode(PD_PIN, INPUT);
-    pinMode(OPPD_PIN, INPUT);
-
-    analogReadResolution(12);
-
-    analogSetPinAttenuation(PD_PIN, ADC_11db);
-    analogSetPinAttenuation(OPPD_PIN, ADC_11db);
-
-    Serial.begin(115200);
-    delay(1000);
-
-    Serial.println();
-    Serial.println("==================================");
-    Serial.println("    LEOMED PCB TEST FIRMWARE");
-    Serial.println("    ESP32-S3 WROOM");
-    Serial.println("    BENCH DIAGNOSTIC MODE");
-    Serial.println("==================================");
-
-    Print_Help();
-}
-
-// ==========================================
-// MAIN LOOP
-// ==========================================
-
-void loop()
-{
-    static String command = "";
-
-    // Non-blocking serial command reception
-    while (Serial.available() > 0)
-    {
-        char c = Serial.read();
-
-        if (c == '\n' || c == '\r')
-        {
-            Process_Command(command);
-            command = "";
-        }
-        else if (command.length() < 64)
-        {
-            command += c;
-        }
-    }
-
-    // Run PID calculations every 400 ms
-    PID_Update();
+void loop() {
+  static uint32_t last = 0;
+  if (millis() - last >= DT_MS) { last += DT_MS; pidStep(); }
+
+  if (Serial.available()) {
+    String s = Serial.readStringUntil('\n'); s.trim();
+    if (s == "t") { setpoint = 0; tare(); }
+    else { setTargetMmHg(s.toFloat()); Serial.printf("Target = %.0f mmHg\n", setpoint); }
+  }
 }
