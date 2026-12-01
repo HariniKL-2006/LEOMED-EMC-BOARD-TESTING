@@ -119,3 +119,26 @@ void loop() {
     else { setTargetMmHg(s.toFloat()); Serial.printf("Target = %.0f mmHg\n", setpoint); }
   }
 }
+
+
+/*
+
+BUZZER 
+
+#include <Arduino.h>
+
+#define BUZZER_PIN  7
+
+void setup()
+{
+    pinMode(BUZZER_PIN, OUTPUT);
+}
+
+void loop()
+{
+    tone(BUZZER_PIN, 500);  // Buzzer ON
+    delay(1000);
+
+    noTone(BUZZER_PIN);      // Buzzer OFF
+    delay(1000);
+}*/
